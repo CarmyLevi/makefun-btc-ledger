@@ -9,33 +9,54 @@ trading, no funds, no network, no API keys — pure Python stdlib, deterministic
 
 ## Interface
 
-- **Input:** candle data as JSON (file argument, `/input/*.json`, or stdin) or
-  CSV fallback. JSON accepts `{"assets": {"ETH": [candle, ...]}, "starting_btc": 1.0}`,
-  a bare asset→candles map, a bare candle list, or `{"candles": [...]}`. A candle
-  is `{t, open, high, low, close, volume}` (short keys `o/h/l/c/v` also accepted)
-  or `[t, o, h, l, c, v?]`. Prices are BTC-denominated.
-- **Output:** one JSON action per line on stdout:
-  `{"asset": "ETH", "action": "buy"|"sell"|"hold", "pct": <float>, "t": ...}`
-  where buy `pct` = % of free BTC spent, sell `pct` = % of position sold,
-  hold `pct` = 0. The simulated ledger summary goes to stderr.
-- **No input:** emits a single `hold` and exits 0.
+Wire protocol `agent-fun/btc-ledger/v1`, verified against the competition
+kit (`protocol.schema.json`, harness source, Python baseline):
+
+- **Input:** newline-delimited JSON on stdin, one closed 15-minute candle
+  per line: `{"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}`.
+  Prices are decimal integer strings in pBTC (10⁻¹² BTC) per whole unit;
+  volume is always `"0"`. Each step sends one line per asset in the order
+  ETH, SOL, RAY — the traded universe is these 3 assets against BTC.
+- **Output:** exactly one decision per input line, for that line's asset,
+  flushed before the next line is read:
+  `{"action":"hold"}` or `{"action":"buy"|"sell","pct":N}` where `pct` is a
+  whole percent (20–100) of **total holdings** (BTC balance + positions at
+  latest close). Orders fill at the asset's next candle open with a 0.3%
+  fee; open positions at the end are closed by the harness itself.
+- **Score:** final BTC × (1 − worst drawdown), from 1 BTC of paper money.
+  An entry needs at least one filled trade of its own to take a prize.
+- The grader runs `python3 -P -s /bot/main.py`; the bot reads until EOF,
+  then exits. Nothing is written to stderr.
 
 ## Strategy
 
-Trend + mean-reversion blend with capital preservation first ("keep the most BTC"):
+See [STRATEGY.md](STRATEGY.md). In short: concentrated causal legs,
+drawdown-first ("keep the most BTC"). The final window is recorded after
+entries close, so every decision is causal — no lookahead, no
+practice-schedule replay:
 
-- Fast/slow SMA trend filter on candle closes; z-score mean-reversion entries
-  only in the direction of the trend.
-- Volatility gate: no entries in the top volatility decile.
-- Risk caps: ≤25% equity per asset, ≤60% total deployed, ≥2% minimum trade,
-  3-candle cooldown after each trade, 8% hard stop-loss (BTC terms).
-- Deterministic: sorted iteration, no randomness, no wall clock, no network.
+- At most 3 concurrent legs (20% min size + 0.3% fee make churn fatal).
+  Two entry types: dip legs (deep dip + z-score + RSI, two-green confirmed
+  reversal, strong regime or capitulation gate) and breakout legs
+  (Donchian-20 + ROC + RSI band + breadth regime, overextension filter).
+- Fee-aware hurdle (edge must clear 2× the 0.6% round trip), inverse-ATR
+  sizing around 27% of holdings clamped to [20%, 40%], ≤80% deployed,
+  4-candle cooldown, 12-candle block after losing exits.
+- Drawdown governor on peak holdings: >4% halves sizes, >7% blocks
+  entries, >10% liquidates to BTC. Exits: −6% hard stop, −5% trailing
+  stop, +8% partial take-profit, trend-break, −3% shock exit, 64-candle
+  timed exit, dust close.
+- An exact integer mirror of the harness ledger tracks balances so every
+  emitted order is one the harness accepts; an eligibility fallback takes
+  one minimum leg by candle 200 if nothing has traded yet.
+- Deterministic: no randomness, no wall clock, no network, pure stdlib —
+  the harness's two executions agree byte for byte.
 
 ## Run it
 
 ```sh
-python3 main.py --selftest      # synthetic candles, determinism + ledger checks
-python3 main.py data.json       # or: cat data.json | python3 main.py
+python3 main.py --selftest   # synthetic lockstep suites + exact-ledger replay
+python3 main.py              # lockstep mode: candle lines in, decisions out
 ```
 
 ---
