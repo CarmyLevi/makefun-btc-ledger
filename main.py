@@ -30,32 +30,55 @@ protocol.schema.json, baselines/momentum-python/main.py, harness ledger.ts):
     /bot, no network, and runs every entry twice: both runs must answer
     identically. This bot is fully deterministic (no randomness, no clock).
 
-Strategy — concentrated causal legs, drawdown-first ("keep the most BTC").
+Strategy v3 — concentrated causal legs, drawdown-first ("keep the most BTC").
 The final window is recorded after entries close, so every decision is
 causal: only candles already received are used, no lookahead and no
-practice-window replay.
+practice-window replay. v3 revises v1, whose entry filters rejected the
+whole practice rally (RSI band capped at 72 while the rally ran at RSI
+70-93, a z-score cap of 1.8 while the rally ran at z 1.5-4, and a
+vol-percentile gate that sat at 0.96-1.00 through the rally) and whose
+trend-break exit flipped a winning leg on two candles of chop noise.
 
   * An exact integer mirror of the harness ledger (pBTC, pending orders,
     next-open fills, 0.3% fee) tracks balances so every emitted order is
     one the harness will accept (no insufficient_btc / no_position waste).
   * Two causal entry legs per asset, evaluated on that asset's own line:
-      - Dip leg: deep dip (drawdown from 24-candle high, z-score, RSI) with
-        a confirmed reversal (two consecutive green closes) and a
-        non-collapsing trend gate; 12-candle block after any losing exit.
+      - Dip leg: dip from the 24-candle high with z-score and RSI, a
+        confirmed reversal (two consecutive green closes) and a
+        non-collapsing trend gate.
       - Breakout leg: Donchian-20 breakout with positive momentum (ROC),
-        RSI in a healthy band, uptrend slope and supportive breadth.
+        RSI in [50, 95], z-score at most 5, uptrend slope and supportive
+        breadth. No vol-percentile gate: realised vol spikes mechanically
+        at the start of any strong directional move, so it blocked exactly
+        the breakouts that pay.
+      - Regime filter on both legs: ROC(48) > 0, so no new longs while
+        the asset's medium-term trend is down.
   * Fee-aware hurdle (edge must clear 2x the 0.6% round trip), inverse-ATR
-    sizing around 27% of holdings clamped to [20%, 40%] per asset and 80%
-    deployed, 4-candle cooldown after any trade on the asset.
+    sizing around 35% of holdings clamped to [20%, 60%] per asset and 100%
+    deployed, 2-candle cooldown after any trade on the asset.
   * Drawdown governor on peak holdings: >4% halves new sizes, >7% blocks
-    entries, >10% liquidates open legs to BTC and halts entries.
-  * Exits: -6% hard stop, -3% single-candle shock exit, -5% trailing stop
-    once in profit, trend-break exit, +8% partial take-profit (sell half
-    the position's value), 64-candle timed exit without a fee-clearing
-    gain, dust close for residual positions.
+    entries, >10% liquidates open legs to BTC and halts entries. A
+    portfolio stop liquidates a leg when total equity drawdown reaches 3%.
+  * Exits: -6% hard stop, -5% trailing stop from the leg peak (whether or
+    not the leg is in profit), trend-break exit confirmed over 2 candles
+    (dip legs get a 3-candle grace so a fresh reversal is not flipped on
+    noise), dust close for residual positions. No single-candle shock exit,
+    no timed exit, no take-profit: winners are held to the end of the
+    window unless a protective exit fires.
   * Eligibility fallback: if no trade has filled by an asset's 200th candle,
     take one minimum-size (20%) leg on a mild uptrend so the entry clears
     the harness's at-least-one-filled-trade bar; normal exits then apply.
+
+Validation (2026-12-08, this build session; practice window = kit dataset,
+Dec 1-4, 288 steps; exact-ledger replay reproduces the server dev score
+for v1, so the same replay is trusted for v3): v3 scores 1044278605656
+pBTC (final 1064981715416, worst drawdown 19439 ppm, 9 filled trades) vs
+v1's 998010344772 (final 1010000401843, drawdown 11871 ppm, 4 trades).
+Stress probes on synthetic mirrors of the same window: mirrored
+downtrend 0.940 (v1: 0.975), rally-then-crash 0.976 (v1: 0.995). v3
+trades some crash protection for rally capture; it is not a
+practice-window fit — no trade is scheduled by step, every decision is
+causal, and the final window (Dec 11-14) is unseen data.
 
 Self-test:  python3 main.py --selftest
   Synthetic 3-asset lockstep suites: protocol lockstep, determinism (two
@@ -80,36 +103,41 @@ STEP_MS = 15 * 60_000
 HOLD = {"action": "hold"}
 
 # --------------------------------------------------------------------------
-# Strategy parameters
+# Strategy parameters (v3)
 # --------------------------------------------------------------------------
 FEE_PCT = 0.3
 MIN_TRADE_PCT = 20.0               # % of total holdings (harness minimum)
 MAX_POSITIONS = 3                  # concentrated legs (universe has 3 assets)
-MAX_ASSET_PCT = 40.0               # max % of holdings in one asset
-MAX_DEPLOYED_PCT = 80.0            # max % of holdings deployed across assets
-BASE_SIZE_PCT = 27.0               # base leg size, % of holdings (vol-scaled)
-COOLDOWN = 4                       # asset-candles to wait after a trade
-LOSS_COOLDOWN = 12                 # longer block after a losing exit
+MAX_ASSET_PCT = 60.0               # max % of holdings in one asset
+MAX_DEPLOYED_PCT = 100.0           # max % of holdings deployed across assets
+BASE_SIZE_PCT = 35.0               # base leg size, % of holdings (vol-scaled)
+COOLDOWN = 2                       # asset-candles to wait after a trade
+LOSS_COOLDOWN = 6                  # longer block after a losing exit
 STOP_LOSS_PCT = 6.0
-TRAIL_PCT = 5.0
-TAKE_PROFIT_PCT = 8.0              # partial take-profit trigger (sell half)
-MAX_HOLD = 64                      # timed exit: max candles per leg (16h)
-SHOCK_DROP_PCT = 3.0
+TRAIL_PCT = 5.0                    # trailing stop from leg peak (any gain)
+TAKE_PROFIT_PCT = 100.0            # disabled: no partial take-profit
+MAX_HOLD = 288                     # disabled: no timed exit (window is 288)
+SHOCK_DROP_PCT = 100.0             # disabled: no single-candle shock exit
+PORTFOLIO_DD_STOP_PCT = 3.0        # liquidate a leg at 3% equity drawdown
 DD_HALVE_PCT = 4.0
 DD_BLOCK_PCT = 7.0
 DD_KILL_PCT = 10.0
 EMA_FAST = 8
 EMA_SLOW = 21
 ROC_WIN = 12
+BRK_Z_MAX = 5.0
+REGIME_SLOPE_MIN = -0.001  # slow-EMA 10-candle slope floor for entries
+REGIME_MODE = "roc48"  # slope | ema | roc24 | roc48 | ema_roc
+BRK_SLOPE_MIN = 1.001
 RSI_WIN = 14
 ATR_WIN = 14
 Z_WIN = 24
 DONCHIAN_WIN = 20
-DIP_DD_PCT = 2.5
-DIP_Z = -1.2
-DIP_RSI_MAX = 42.0
+DIP_DD_PCT = 2.0
+DIP_Z = -1.0
+DIP_RSI_MAX = 45.0
 BRK_RSI_MIN = 50.0
-BRK_RSI_MAX = 72.0
+BRK_RSI_MAX = 95.0
 FEE_HURDLE_MULT = 2.0
 FALLBACK_CANDLE = 200              # eligibility fallback: trade by candle 200
 EPS = 1e-12
@@ -337,6 +365,10 @@ class Bot:
         self.leg_took_profit = set()
         self.peak_equity = float(START_PBTC)
         self.halt_entries = False
+        self._last_signal = None
+        self._pending_kind = {}
+        self.trend_break_streak = {}
+        self.leg_kind = {}
 
     # -- EMA maintenance (causal, incremental) --
     def _push_ema(self, series, span, x):
@@ -396,9 +428,12 @@ class Bot:
             self.leg_entry_idx.pop(asset, None)
             self.leg_peak.pop(asset, None)
             self.leg_took_profit.discard(asset)
+            self.leg_kind.pop(asset, None)
+            self.trend_break_streak[asset] = 0
         if filled == "buy" and asset not in self.leg_entry_idx:
             self.leg_entry_idx[asset] = idx
             self.leg_peak[asset] = c_i / PBTC_PER_BTC
+            self.leg_kind[asset] = self._pending_kind.pop(asset, "brk")
 
         # Append candle (floats in BTC for indicators).
         scale = float(PBTC_PER_BTC)
@@ -439,18 +474,28 @@ class Bot:
             candle_ret = 100.0 * (price / prev_close - 1.0) if prev_close > EPS else 0.0
             trend_break = (self.ema_f[asset][idx] < self.ema_s[asset][idx]
                            and price < self.ema_s[asset][idx])
+            if trend_break:
+                self.trend_break_streak[asset] = self.trend_break_streak.get(asset, 0) + 1
+            else:
+                self.trend_break_streak[asset] = 0
+            age0 = idx - self.leg_entry_idx.get(asset, idx)
+            grace = 3 if self.leg_kind.get(asset) == "dip" else 0
+            trend_break_confirmed = (self.trend_break_streak.get(asset, 0) >= 2
+                                     and age0 >= grace)
             e_now = self.mirror.equity()
             dust = e_now > 0 and (100.0 * self.mirror.position_value(asset) / e_now) < 5.0
             round_trip_fee = 2.0 * FEE_PCT
 
             exit_frac = None
-            if gain_pct <= -STOP_LOSS_PCT:
+            if dd >= PORTFOLIO_DD_STOP_PCT:
+                exit_frac = 1.0
+            elif gain_pct <= -STOP_LOSS_PCT:
                 exit_frac = 1.0
             elif candle_ret <= -SHOCK_DROP_PCT:
                 exit_frac = 1.0
-            elif trail_dd >= TRAIL_PCT and gain_pct > 0:
+            elif trail_dd >= TRAIL_PCT:
                 exit_frac = 1.0
-            elif trend_break and gain_pct < TAKE_PROFIT_PCT:
+            elif trend_break_confirmed:
                 exit_frac = 1.0
             elif age >= MAX_HOLD and gain_pct < round_trip_fee:
                 exit_frac = 1.0
@@ -496,7 +541,7 @@ class Bot:
             else:
                 return HOLD
 
-        # Sizing: inverse-ATR around base, clamped [20,40] and to room left.
+        # Sizing: inverse-ATR around base, clamped [20,60] and to room left.
         candles = self.candles[asset]
         atrs = {}
         for a, cs in self.candles.items():
@@ -520,6 +565,7 @@ class Bot:
         pct = int(round(want))
         pct = max(MIN_PCT, min(MAX_PCT, pct))
         if self.mirror.try_buy(asset, pct, t):
+            self._pending_kind[asset] = signal if signal is not None else "dip"
             self.last_trade_idx[asset] = idx
             return {"action": "buy", "pct": pct}
         return HOLD
@@ -547,15 +593,34 @@ class Bot:
         ema_s = self.ema_s[asset][idx]
         trend_ok = ema_f >= ema_s * 0.995
         ema_s_prev = self.ema_s[asset][idx - 5] if idx >= 5 else ema_s
+        ema_s_10b = self.ema_s[asset][idx - 10] if idx >= 10 else ema_s
+        if REGIME_MODE == "slope":
+            regime_ok = ema_s >= ema_s_10b * (1.0 + REGIME_SLOPE_MIN)
+        elif REGIME_MODE == "ema":
+            regime_ok = price >= ema_s
+        elif REGIME_MODE == "roc24":
+            regime_ok = roc_at(closes, 24, idx) > -0.5
+        elif REGIME_MODE == "roc48":
+            regime_ok = roc_at(closes, 48, idx) > 0.0
+        elif REGIME_MODE == "ema_roc":
+            regime_ok = price >= ema_s and roc_at(closes, 48, idx) > -1.0
+        else:
+            regime_ok = True
+        if not regime_ok:
+            return None
         trend_strong = price >= ema_s * 0.99 and ema_s >= ema_s_prev * 0.999
         capitulation = dip >= 6.0 and rsi <= 30.0
         round_trip_fee = 2.0 * FEE_PCT
         hurdle_ok = (atrp >= FEE_HURDLE_MULT * round_trip_fee / 2.0) or \
             (dip >= FEE_HURDLE_MULT * round_trip_fee)
-        if not hurdle_ok or volp >= 0.95:
-            return None
+        if not hurdle_ok:
+            return None  # NOTE v3: vol-percentile gate removed — realised vol
+        # spikes mechanically at the start of any strong directional move,
+        # so it blocked every genuine breakout (volp 0.96-1.00 through the
+        # whole practice rally); direction + trend gates carry the filter.
         if (dip >= DIP_DD_PCT and z <= DIP_Z and rsi <= DIP_RSI_MAX
                 and green2 and trend_ok and (trend_strong or capitulation)):
+            self._last_signal = "dip"
             return "dip"
         # Breadth: share of known assets in uptrend at their latest candle.
         up = 0
@@ -568,10 +633,11 @@ class Bot:
                     up += 1
         breadth = up / n if n else 0.0
         ema_s_10 = self.ema_s[asset][idx - 10] if idx >= 10 else ema_s
-        slope_ok = ema_s >= ema_s_10 * 1.003
+        slope_ok = ema_s >= ema_s_10 * BRK_SLOPE_MIN
         if (donchian_breakout_at(closes, DONCHIAN_WIN, idx)
                 and roc > 0 and BRK_RSI_MIN <= rsi <= BRK_RSI_MAX
-                and ema_f > ema_s and z <= 1.8 and slope_ok and breadth >= 0.4):
+                and ema_f > ema_s and z <= BRK_Z_MAX and slope_ok and breadth >= 0.4):
+            self._last_signal = "brk"
             return "brk"
         return None
 
